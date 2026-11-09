@@ -4,7 +4,6 @@ import logging
 import datetime
 import os
 import pytz
-import sqlite3
 import aiohttp
 from aiohttp import web
 
@@ -234,7 +233,7 @@ async def websocket_handler(request: web.Request):
 
     return ws
 
-# --- 🌐 REST HTTP API ENDPOINTS (STATUS, SYMBOLS & CHART HISTORICAL DATA) ---
+# --- 🌐 REST HTTP API ENDPOINTS (STATUS & CHART HISTORICAL DATA) ---
 async def home_route(request: web.Request):
     market_status = is_market_open()
     active_mode = "100% Pure WebSocket Mode (Market is OPEN)" if market_status else "REST API v2 / Historical Mode (Market is CLOSED)"
@@ -246,67 +245,8 @@ async def home_route(request: web.Request):
         "active_stream_mode": active_mode,
         "subscribed_tokens_count": len(SUBSCRIBED_TOKENS),
         "connected_android_clients": len(CONNECTED_CLIENTS),
-        "version": "1.3.4"
+        "version": "1.3.3"
     })
-
-async def handle_get_symbols(request: web.Request):
-    try:
-        exchange = request.query.get('exchange', 'ALL')
-        kind = request.query.get('kind', 'ALL')
-        search = request.query.get('search', '').strip().upper()
-
-        db_path = 'angel_master.db'
-        if not os.path.exists(db_path):
-            return web.json_response([], status=200)
-
-        def query_db():
-            conn = sqlite3.connect(db_path)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-
-            sql = "SELECT token, symbol, exch_seg, strike, expiry, name, lotsize, tick_size, instrumenttype FROM symbols WHERE 1=1"
-            params = []
-
-            if exchange != 'ALL':
-                if exchange == 'NSE':
-                    sql += " AND (exch_seg IN ('NSE', 'NFO', 'NSE_EQ', 'NSE_FO') OR exch_seg LIKE 'NSE%')"
-                elif exchange == 'BSE':
-                    sql += " AND (exch_seg IN ('BSE', 'BFO', 'BSE_EQ', 'BSE_FO') OR exch_seg LIKE 'BSE%')"
-                elif exchange == 'MCX':
-                    sql += " AND (exch_seg IN ('MCX', 'MCX_FO') OR exch_seg LIKE 'MCX%')"
-
-            if kind == 'CE':
-                sql += " AND (symbol LIKE '%CE' OR instrumenttype LIKE '%CE%' OR (instrumenttype LIKE '%OPT%' AND symbol NOT LIKE '%PE'))"
-            elif kind == 'PE':
-                sql += " AND (symbol LIKE '%PE' OR instrumenttype LIKE '%PE%')"
-            elif kind == 'FUT':
-                sql += " AND (instrumenttype LIKE '%FUT%' OR symbol LIKE '%FUT%' OR instrumenttype LIKE '%COM%' OR (strike IS NULL OR strike = '' OR strike = '0.0')) AND symbol NOT LIKE '%CE' AND symbol NOT LIKE '%PE'"
-
-            if search:
-                letters = "".join([c for c in search if c.isalpha()])
-                digits = "".join([c for c in search if c.isdigit()])
-                if letters and digits:
-                    sql += " AND ((symbol LIKE ? OR name LIKE ?) AND (symbol LIKE ? OR strike LIKE ? OR name LIKE ?))"
-                    params.extend([f"%{letters}%", f"%{letters}%", f"%{digits}%", f"%{digits}%", f"%{digits}%"])
-                elif letters:
-                    sql += " AND (symbol LIKE ? OR name LIKE ?)"
-                    params.extend([f"%{letters}%", f"%{letters}%"])
-                elif digits:
-                    sql += " AND (symbol LIKE ? OR strike LIKE ? OR name LIKE ?)"
-                    params.extend([f"%{digits}%", f"%{digits}%", f"%{digits}%"])
-
-            sql += " ORDER BY expiry ASC LIMIT 400;"
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
-            result = [dict(row) for row in rows]
-            conn.close()
-            return result
-
-        symbols_list = await asyncio.to_thread(query_db)
-        return web.json_response(symbols_list)
-    except Exception as e:
-        logger.error(f"❌ Error in handle_get_symbols: {e}")
-        return web.json_response([], status=500)
 
 async def fetch_chart_data(request: web.Request):
     try:
@@ -482,7 +422,6 @@ async def fetch_chart_data(request: web.Request):
 
 app.router.add_get('/', home_route)
 app.router.add_get('/ws', websocket_handler)
-app.router.add_get('/api/symbols', handle_get_symbols)
 app.router.add_post('/api/get_chart_data', fetch_chart_data)
 
 # --- 🔄 BACKGROUND TASKS ---
