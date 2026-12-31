@@ -5,6 +5,7 @@ import logging
 import datetime
 import os
 import time
+import urllib.parse
 import pytz
 import aiohttp
 from aiohttp import web
@@ -19,14 +20,10 @@ IST = pytz.timezone('Asia/Kolkata')
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("MUNH_TITAN_WEBSOCKET")
 
-# --- 🔑 UPSTOX CREDENTIALS ---
-API_KEY = os.getenv("UPSTOX_API_KEY", "eba0a80f-c907-42fa-a926-6672a120254d").strip()
-API_SECRET = os.getenv("UPSTOX_API_SECRET", "cg0pdqyg8t").strip()
-
-# 1-YEAR ANALYTICS ACCESS TOKEN
-DEFAULT_TOKEN = "eyJ0eXAiOiJKV1QiLCJrZXlfaWQiOiJza1_2MS4wIiwiYWxnIjoiSFMyNTYifQ.eyJzdWIiOiI2MkFIN0siLCJqdGkiOiI2YTdhMTJlZjk1YjgyYzEzZjc5OWEyMmIiLCJpc011bHRpQ2xpZW50IjpmYWxzZSwiaXNQbHVzUGxhbiI6ZmFsc2UsImlzRXh0ZW5kZWQiOnRydWUsImlhdCI6MTc4NjM4NTEzNSwiaXNzIjoidWRhcGktZ2F0ZXdheS1zZXJ2aWNlIiwiZXhwIjoxODE3OTM1MjAwfQ.0z7HMMUZUwJ6mRkzY3EUE1bB36_i1c7M-6yiNc8clgs"
-
-ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", DEFAULT_TOKEN).strip()
+# --- 🔑 UPSTOX CREDENTIALS (FROM ENV) ---
+API_KEY = os.getenv("UPSTOX_API_KEY", "").strip()
+API_SECRET = os.getenv("UPSTOX_API_SECRET", "").strip()
+ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 
 configuration = upstox_client.Configuration()
 configuration.access_token = ACCESS_TOKEN
@@ -35,7 +32,7 @@ configuration.access_token = ACCESS_TOKEN
 LTP_CACHE = {}
 LIVE_CANDLES_CACHE = {}        # Real-time 1-min candle cache from websocket ticks
 LAST_BROADCAST_TIME = {}       # Throttling dictionary (1-second limit)
-SUBSCRIBED_TOKENS = set(["NSE_INDEX|Nifty 50", "BSE_INDEX|SENSEX", "MCX_FO|495213", "MCX_FO|563946"])
+SUBSCRIBED_TOKENS = set()
 CONNECTED_CLIENTS = set()
 MAIN_EVENT_LOOP = None
 streamer = None
@@ -55,6 +52,12 @@ SYMBOLS_LAST_REFRESH = 0.0
 SYMBOLS_REFRESH_TTL = int(os.getenv("SYMBOLS_REFRESH_TTL_SECONDS", "43200"))  # 12 hours
 SYMBOLS_REFRESH_LOCK = asyncio.Lock()
 
+# --- 📊 OPTION CHAIN & MARKET MOVERS CACHES ---
+EXPIRIES_CACHE = {}            # {instrument_key: (ts, [yyyy-mm-dd, ...])}
+EXPIRIES_CACHE_TTL = 1800      # 30 minutes
+MARKET_MOVERS_CACHE = {"ts": 0.0, "data": None}
+MARKET_MOVERS_TTL = 15         # 15 seconds
+
 # Aiohttp App Setup
 app = web.Application()
 
@@ -63,10 +66,8 @@ def is_market_open() -> bool:
     now = datetime.datetime.now(IST)
     if now.weekday() >= 5:
         return False
-
     market_start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     market_end = now.replace(hour=23, minute=30, second=0, microsecond=0)
-
     return market_start <= now <= market_end
 
 def _parse_candle_epoch(t_raw) -> int:
@@ -121,6 +122,159 @@ def _normalize_instrument_row(row: dict) -> dict:
         "_search": search_blob,
     }
 
+def _resolve_underlying_key(symbol: str = "", token: str = "") -> str:
+    """Dynamically resolve instrument_key from SYMBOLS_CACHE without hardcoding."""
+    tk = (token or "").strip().replace(":", "|")
+    if tk and "|" in tk:
+        return tk
+
+    sym_u = (symbol or "").strip().upper()
+    if not sym_u:
+        return ""
+
+    # Exact match in INDEX instruments first
+    for item in SYMBOLS_CACHE:
+        seg = item["exch_seg"].upper()
+        itype = item["instrumenttype"].upper()
+        if "INDEX" in seg or "INDEX" in itype:
+            s_u = item["symbol"].upper()
+            n_u = item["name"].upper()
+            if sym_u == s_u or sym_u == n_u:
+                return item["instrument_key"]
+
+    # Partial match in INDEX instruments
+    for item in SYMBOLS_CACHE:
+        seg = item["exch_seg"].upper()
+        itype = item["instrumenttype"].upper()
+        if "INDEX" in seg or "INDEX" in itype:
+            if sym_u in item["symbol"].upper() or sym_u in item["name"].upper():
+                return item["instrument_key"]
+
+    # Fallback: any exact symbol match in cache
+    for item in SYMBOLS_CACHE:
+        if item["symbol"].upper() == sym_u:
+            return item["instrument_key"]
+
+    return tk
+
+def _lookup_lot_size(symbol: str, expiry_iso: str) -> int:
+    sym_u = (symbol or "").strip().upper()
+    for item in SYMBOLS_CACHE:
+        itype = item["instrumenttype"].upper()
+        if ("OPT" in itype or itype in ("CE", "PE")) and item["symbol"].upper().startswith(sym_u):
+            if not expiry_iso or item["expiry"] == expiry_iso:
+                try:
+                    ls = int(item["lotsize"])
+                    if ls > 0:
+                        return ls
+                except (ValueError, TypeError):
+                    continue
+    return 1
+
+def _normalize_expiry_to_iso(expiry_raw: str) -> str:
+    s = (expiry_raw or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d %b %Y", "%d-%b-%Y", "%d%b%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s
+
+def _subscribe_tokens_safe(tokens: list):
+    new_keys = []
+    for t in tokens:
+        if not t:
+            continue
+        norm = str(t).strip().replace(":", "|")
+        if norm and norm not in SUBSCRIBED_TOKENS:
+            SUBSCRIBED_TOKENS.add(norm)
+            new_keys.append(norm)
+    if new_keys and streamer:
+        try:
+            streamer.subscribe(new_keys, "ltpc")
+            logger.info(f"📡 Auto-subscribed {len(new_keys)} tokens to Upstox WS")
+        except Exception as e:
+            logger.info(f"ℹ️ Subscription deferred: {e}")
+
+def _compute_max_pain(strikes_rows: list, fallback_spot: float) -> float:
+    if not strikes_rows:
+        return fallback_spot
+    best_strike = strikes_rows[0]["strike"]
+    best_loss = None
+    for cand in strikes_rows:
+        c_stk = cand["strike"]
+        total_loss = 0.0
+        for r in strikes_rows:
+            ce_oi = max(1.0, float(r.get("CE", {}).get("oiLakh", 0.0)))
+            pe_oi = max(1.0, float(r.get("PE", {}).get("oiLakh", 0.0)))
+            total_loss += max(0.0, c_stk - r["strike"]) * ce_oi
+            total_loss += max(0.0, r["strike"] - c_stk) * pe_oi
+        if best_loss is None or total_loss < best_loss:
+            best_loss = total_loss
+            best_strike = c_stk
+    return best_strike
+
+async def _fetch_upstox_expiries(instrument_key: str) -> list:
+    if not instrument_key:
+        return []
+    now_ts = time.time()
+    cached = EXPIRIES_CACHE.get(instrument_key)
+    if cached and (now_ts - cached[0] < EXPIRIES_CACHE_TTL):
+        return cached[1]
+
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {ACCESS_TOKEN}",
+    }
+    today_iso = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+    expiries = []
+
+    try:
+        url = f"https://api.upstox.com/v2/option/contract?instrument_key={urllib.parse.quote(instrument_key)}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    for row in payload.get("data", []) or []:
+                        exp = str(row.get("expiry") or "").strip()
+                        if exp and exp >= today_iso and exp not in expiries:
+                            expiries.append(exp)
+        expiries.sort()
+    except Exception as e:
+        logger.error(f"❌ Error fetching expiries for {instrument_key}: {e}")
+
+    if expiries:
+        EXPIRIES_CACHE[instrument_key] = (now_ts, expiries)
+    return expiries
+
+async def _fetch_upstox_quotes_batch(instrument_keys: list, chunk_size: int = 100) -> dict:
+    if not instrument_keys:
+        return {}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {ACCESS_TOKEN}",
+    }
+    merged = {}
+    async with aiohttp.ClientSession() as session:
+        for i in range(0, len(instrument_keys), chunk_size):
+            batch = instrument_keys[i:i + chunk_size]
+            joined = urllib.parse.quote(",".join(batch))
+            url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={joined}"
+            try:
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        if payload.get("status") == "success":
+                            merged.update(payload.get("data", {}) or {})
+                    else:
+                        logger.warning(f"⚠️ Upstox quotes batch returned HTTP {resp.status}")
+            except Exception as e:
+                logger.error(f"❌ Error fetching quotes batch: {e}")
+    return merged
+
 async def refresh_symbols_cache(force: bool = False) -> bool:
     global SYMBOLS_CACHE, SYMBOLS_LAST_REFRESH
 
@@ -137,7 +291,7 @@ async def refresh_symbols_cache(force: bool = False) -> bool:
         seen_keys = set()
 
         timeout = aiohttp.ClientTimeout(total=90)
-        headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "MUNH-Titan-Streamer/1.4.1"}
+        headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "MUNH-Titan-Streamer/1.6.0"}
 
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             urls_to_try = [INSTRUMENTS_URLS[0]] if INSTRUMENTS_URLS else []
@@ -283,7 +437,6 @@ async def broadcast_tick(token: str, price: float):
             "low": price,
             "close": price
         }
-        # Keep only the latest 300 1-minute buckets per token to bound memory
         if len(LIVE_CANDLES_CACHE[token]) > 300:
             oldest_keys = sorted(LIVE_CANDLES_CACHE[token].keys())[:-300]
             for old_k in oldest_keys:
@@ -294,16 +447,10 @@ async def broadcast_tick(token: str, price: float):
         candle["low"] = min(candle["low"], price)
         candle["close"] = price
 
-    if "Nifty 50" in token:
-        LTP_CACHE["NIFTY"] = price_str
-    elif "SENSEX" in token:
-        LTP_CACHE["SENSEX"] = price_str
-
     if now_ts - LAST_BROADCAST_TIME.get(token, 0) < 1.0:
         return
 
     LAST_BROADCAST_TIME[token] = now_ts
-
     current_candle = LIVE_CANDLES_CACHE[token][current_minute_key]
 
     payload = {
@@ -341,7 +488,7 @@ async def start_upstox_websocket_streamer():
         if SUBSCRIBED_TOKENS:
             try:
                 streamer.subscribe(list(SUBSCRIBED_TOKENS), "ltpc")
-                logger.info(f"📡 Subscribed Tokens on WS Open: {list(SUBSCRIBED_TOKENS)}")
+                logger.info(f"📡 Subscribed Tokens on WS Open: {len(SUBSCRIBED_TOKENS)}")
             except Exception as e:
                 logger.error(f"❌ Error in streamer subscription: {e}")
 
@@ -423,9 +570,8 @@ async def websocket_handler(request: web.Request):
                             try:
                                 if streamer:
                                     streamer.subscribe([norm_token], "ltpc")
-                                    logger.info(f"📡 Dynamically Subscribed via Upstox WS: {norm_token}")
-                            except Exception as sub_err:
-                                logger.info(f"ℹ️ Subscription deferred for {norm_token} until WS open.")
+                            except Exception:
+                                pass
 
                     if streamer and new_tokens:
                         try:
@@ -446,7 +592,7 @@ async def websocket_handler(request: web.Request):
 
     return ws
 
-# --- 🌐 REST HTTP API ENDPOINTS (STATUS, SYMBOL SEARCH & CHART HISTORICAL DATA) ---
+# --- 🌐 REST HTTP API ENDPOINTS ---
 async def home_route(request: web.Request):
     market_status = is_market_open()
     active_mode = "100% Pure WebSocket Mode (Market is OPEN)" if market_status else "REST API v2 / Historical Mode (Market is CLOSED)"
@@ -463,8 +609,259 @@ async def home_route(request: web.Request):
             datetime.datetime.fromtimestamp(SYMBOLS_LAST_REFRESH, IST).strftime("%Y-%m-%d %H:%M:%S")
             if SYMBOLS_LAST_REFRESH else None
         ),
-        "version": "1.4.1"
+        "version": "1.6.0"
     })
+
+async def get_spot_price(request: web.Request):
+    if not SYMBOLS_CACHE:
+        await refresh_symbols_cache(force=False)
+
+    symbol = request.query.get("symbol", "")
+    token = request.query.get("token", "")
+    instrument_key = _resolve_underlying_key(symbol, token)
+
+    if not instrument_key:
+        return web.json_response({"status": False, "message": "Symbol not found in master cache"}, status=404)
+
+    cached_ltp = 0.0
+    try:
+        cached_ltp = float(LTP_CACHE.get(instrument_key) or 0.0)
+    except ValueError:
+        cached_ltp = 0.0
+
+    quotes = await _fetch_upstox_quotes_batch([instrument_key])
+    q_data = quotes.get(instrument_key) or quotes.get(instrument_key.replace("|", ":")) or (
+        next(iter(quotes.values()), {}) if quotes else {}
+    )
+
+    last_price = float(q_data.get("last_price") or cached_ltp or 0.0)
+    net_change = float(q_data.get("net_change") or 0.0)
+    prev_close = float(q_data.get("ohlc", {}).get("close") or 0.0)
+    if prev_close <= 0.0 and last_price > 0.0:
+        prev_close = last_price - net_change
+    pct_change = (net_change / prev_close * 100.0) if prev_close > 0.0 else 0.0
+
+    if last_price > 0.0:
+        LTP_CACHE[instrument_key] = f"{last_price:.2f}"
+        _subscribe_tokens_safe([instrument_key])
+
+    return web.json_response({
+        "status": last_price > 0.0,
+        "symbol": symbol,
+        "instrument_key": instrument_key,
+        "spot": round(last_price, 2),
+        "ltp": round(last_price, 2),
+        "change": round(net_change, 2),
+        "pChange": round(pct_change, 2),
+    })
+
+async def get_option_chain(request: web.Request):
+    if not SYMBOLS_CACHE:
+        await refresh_symbols_cache(force=False)
+
+    symbol = request.query.get("symbol", "")
+    token = request.query.get("token", "")
+    requested_expiry = request.query.get("expiry", "")
+    instrument_key = _resolve_underlying_key(symbol, token)
+
+    if not instrument_key:
+        return web.json_response({"status": False, "message": "Underlying instrument not found in cache", "strikes": []}, status=404)
+
+    expiries = await _fetch_upstox_expiries(instrument_key)
+    expiry_iso = _normalize_expiry_to_iso(requested_expiry)
+    if not expiry_iso or (expiries and expiry_iso not in expiries):
+        expiry_iso = expiries[0] if expiries else expiry_iso
+
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {ACCESS_TOKEN}",
+    }
+
+    spot = 0.0
+    spot_chg = 0.0
+    spot_pct = 0.0
+    strikes_out = []
+    tokens_to_subscribe = [instrument_key]
+    lot_size = _lookup_lot_size(symbol, expiry_iso)
+
+    try:
+        if expiry_iso:
+            url = (
+                f"https://api.upstox.com/v2/option/chain"
+                f"?instrument_key={urllib.parse.quote(instrument_key)}"
+                f"&expiry_date={urllib.parse.quote(expiry_iso)}"
+            )
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        chain_items = payload.get("data", []) or []
+                        for item in chain_items:
+                            stk = float(item.get("strike_price") or 0.0)
+                            if stk <= 0.0:
+                                continue
+                            u_spot = float(item.get("underlying_spot_price") or 0.0)
+                            if u_spot > 0.0:
+                                spot = u_spot
+
+                            ce = item.get("call_options") or {}
+                            pe = item.get("put_options") or {}
+                            ce_md = ce.get("market_data") or {}
+                            pe_md = pe.get("market_data") or {}
+
+                            ce_key = str(ce.get("instrument_key") or "")
+                            pe_key = str(pe.get("instrument_key") or "")
+
+                            ce_ltp = float(ce_md.get("ltp") or 0.0)
+                            pe_ltp = float(pe_md.get("ltp") or 0.0)
+                            ce_close = float(ce_md.get("close_price") or 0.0)
+                            pe_close = float(pe_md.get("close_price") or 0.0)
+
+                            ce_chg_pct = ((ce_ltp - ce_close) / ce_close * 100.0) if ce_close > 0.0 and ce_ltp > 0.0 else 0.0
+                            pe_chg_pct = ((pe_ltp - pe_close) / pe_close * 100.0) if pe_close > 0.0 and pe_ltp > 0.0 else 0.0
+
+                            ce_oi_lakh = float(ce_md.get("oi") or 0.0) / 100000.0
+                            pe_oi_lakh = float(pe_md.get("oi") or 0.0) / 100000.0
+
+                            if ce_key and ce_ltp > 0.0:
+                                LTP_CACHE[ce_key] = f"{ce_ltp:.2f}"
+                            if pe_key and pe_ltp > 0.0:
+                                LTP_CACHE[pe_key] = f"{pe_ltp:.2f}"
+
+                            strikes_out.append({
+                                "strike": stk,
+                                "lotsize": lot_size,
+                                "CE": {
+                                    "token": ce_key,
+                                    "ltp": round(ce_ltp, 2),
+                                    "pChange": round(ce_chg_pct, 2),
+                                    "oiLakh": round(ce_oi_lakh, 2),
+                                },
+                                "PE": {
+                                    "token": pe_key,
+                                    "ltp": round(pe_ltp, 2),
+                                    "pChange": round(pe_chg_pct, 2),
+                                    "oiLakh": round(pe_oi_lakh, 2),
+                                },
+                            })
+                    else:
+                        logger.warning(f"⚠️ Upstox option chain returned HTTP {resp.status}")
+    except Exception as e:
+        logger.error(f"❌ Error fetching option chain for {instrument_key}: {e}")
+
+    strikes_out.sort(key=lambda r: r["strike"])
+
+    # Auto-subscribe ATM +/- 7 strikes (15 strikes) to live WebSocket
+    if strikes_out and spot > 0.0:
+        atm_idx = min(range(len(strikes_out)), key=lambda i: abs(strikes_out[i]["strike"] - spot))
+        start = max(0, atm_idx - 7)
+        end = min(len(strikes_out), start + 15)
+        start = max(0, end - 15)
+        for r in strikes_out[start:end]:
+            if r["CE"]["token"]:
+                tokens_to_subscribe.append(r["CE"]["token"])
+            if r["PE"]["token"]:
+                tokens_to_subscribe.append(r["PE"]["token"])
+
+    _subscribe_tokens_safe(tokens_to_subscribe)
+
+    if spot <= 0.0:
+        try:
+            spot = float(LTP_CACHE.get(instrument_key) or 0.0)
+        except ValueError:
+            spot = 0.0
+
+    total_ce_oi = sum(r["CE"]["oiLakh"] for r in strikes_out)
+    total_pe_oi = sum(r["PE"]["oiLakh"] for r in strikes_out)
+    pcr = (total_pe_oi / total_ce_oi) if total_ce_oi > 0.0 else 0.0
+    max_pain = _compute_max_pain(strikes_out, spot)
+
+    return web.json_response({
+        "status": True,
+        "symbol": symbol,
+        "instrument_key": instrument_key,
+        "expiry": expiry_iso,
+        "expiries": expiries,
+        "spot": round(spot, 2),
+        "change": round(spot_chg, 2),
+        "pChange": round(spot_pct, 2),
+        "maxPain": round(max_pain, 2),
+        "pcr": round(pcr, 2),
+        "count": len(strikes_out),
+        "strikes": strikes_out,
+    })
+
+async def get_market_movers(request: web.Request):
+    """Dynamically builds Top 10 Gainers, Top 10 Losers, and Top 10 Popular from SYMBOLS_CACHE."""
+    if not SYMBOLS_CACHE:
+        await refresh_symbols_cache(force=False)
+
+    now_ts = time.time()
+    if MARKET_MOVERS_CACHE["data"] and (now_ts - MARKET_MOVERS_CACHE["ts"] < MARKET_MOVERS_TTL):
+        return web.json_response(MARKET_MOVERS_CACHE["data"])
+
+    try:
+        sample_size = int(request.query.get("pool", "200"))
+    except ValueError:
+        sample_size = 200
+    sample_size = max(30, min(sample_size, 500))
+
+    # Pull NSE_EQ symbols dynamically from SYMBOLS_CACHE (no hardcoded stock list)
+    nse_equities = [
+        item for item in SYMBOLS_CACHE
+        if item["exch_seg"].upper() == "NSE_EQ" and item["instrumenttype"].upper() == "EQ"
+    ]
+    pool = nse_equities[:sample_size]
+    keys = [item["instrument_key"] for item in pool]
+
+    quotes = await _fetch_upstox_quotes_batch(keys, chunk_size=100)
+
+    rows = []
+    for item in pool:
+        inst_key = item["instrument_key"]
+        q_data = quotes.get(inst_key) or quotes.get(inst_key.replace("|", ":")) or {}
+        ltp = float(q_data.get("last_price") or 0.0)
+        if ltp <= 0.0:
+            continue
+
+        net_chg = float(q_data.get("net_change") or 0.0)
+        prev_close = float(q_data.get("ohlc", {}).get("close") or 0.0)
+        if prev_close <= 0.0:
+            prev_close = ltp - net_chg
+        pct = (net_chg / prev_close * 100.0) if prev_close > 0.0 else 0.0
+        vol = int(q_data.get("volume") or 0)
+
+        LTP_CACHE[inst_key] = f"{ltp:.2f}"
+
+        rows.append({
+            "symbol": item["symbol"],
+            "name": item["name"],
+            "instrument_key": inst_key,
+            "token": inst_key,
+            "exch_seg": "NSE",
+            "instrumenttype": "STK",
+            "ltp": round(ltp, 2),
+            "price": round(ltp, 2),
+            "change": round(net_chg, 2),
+            "pChange": round(pct, 2),
+            "volume": vol,
+        })
+
+    top_gainers = sorted(rows, key=lambda x: x["pChange"], reverse=True)[:10]
+    top_losers = sorted(rows, key=lambda x: x["pChange"])[:10]
+    popular_10 = sorted(rows, key=lambda x: x["volume"], reverse=True)[:10]
+
+    response_payload = {
+        "status": True,
+        "updated_at_ist": datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+        "scanned_count": len(rows),
+        "top_gainers": top_gainers,
+        "top_losers": top_losers,
+        "popular": popular_10,
+    }
+    MARKET_MOVERS_CACHE["ts"] = now_ts
+    MARKET_MOVERS_CACHE["data"] = response_payload
+    return web.json_response(response_payload)
 
 async def search_symbols_get(request: web.Request):
     q = request.query.get("q") or request.query.get("query") or ""
@@ -689,6 +1086,9 @@ async def fetch_chart_data(request: web.Request):
 
 app.router.add_get('/', home_route)
 app.router.add_get('/ws', websocket_handler)
+app.router.add_get('/api/spot_price', get_spot_price)
+app.router.add_get('/api/option_chain', get_option_chain)
+app.router.add_get('/api/market_movers', get_market_movers)
 app.router.add_get('/api/search_symbols', search_symbols_get)
 app.router.add_post('/api/search_symbols', search_symbols_post)
 app.router.add_post('/api/get_chart_data', fetch_chart_data)
